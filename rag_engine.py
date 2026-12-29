@@ -1,8 +1,9 @@
 """
 RAG Engine — chunking, indexing, retrieval, and generation.
 
-Uses TF-IDF for retrieval (zero heavy dependencies) with optional OpenAI
-generation.  Falls back to extractive answering when no API key is set.
+Uses FAISS for vector retrieval with sentence-transformers embeddings and
+optional OpenAI generation.  Falls back to extractive answering when no
+API key is set.
 """
 
 from __future__ import annotations
@@ -15,11 +16,12 @@ import re
 from pathlib import Path
 from typing import Any
 
+import faiss
+import numpy as np
 from PyPDF2 import PdfReader
+from sentence_transformers import SentenceTransformer
 
 logger = logging.getLogger(__name__)
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import cosine_similarity
 
 # ---------------------------------------------------------------------------
 # Text extraction
@@ -68,23 +70,24 @@ def chunk_text(
     text: str,
     source: str,
     chunk_size: int = 500,
-    chunk_overlap: int = 50,
+    chunk_overlap: int = 100,
 ) -> list[dict[str, Any]]:
-    """Split *text* into overlapping chunks with metadata."""
-    words = text.split()
+    """Split *text* into overlapping chunks of ~*chunk_size* **characters**."""
     chunks: list[dict[str, Any]] = []
     start = 0
     idx = 0
-    while start < len(words):
+    while start < len(text):
         end = start + chunk_size
-        chunk_words = words[start:end]
-        chunk_str = " ".join(chunk_words).strip()
+        chunk_str = text[start:end].strip()
         if chunk_str:
             chunks.append(
                 {"text": chunk_str, "source": source, "chunk_index": idx}
             )
             idx += 1
-        start += chunk_size - chunk_overlap
+        step = chunk_size - chunk_overlap
+        if step <= 0:
+            step = 1
+        start += step
     return chunks
 
 
@@ -92,33 +95,31 @@ def chunk_text(
 # RAG Engine
 # ---------------------------------------------------------------------------
 
-_INDEX_DIR = "faiss_index"  # kept for compat with README naming
+_INDEX_DIR = "faiss_index"
+_EMBED_MODEL = os.getenv("EMBED_MODEL", "all-MiniLM-L6-v2")
 
 
 class RAGEngine:
-    """Lightweight RAG engine backed by TF-IDF retrieval."""
+    """RAG engine backed by FAISS vector retrieval."""
 
     def __init__(self) -> None:
         self.documents: list[dict[str, Any]] = []  # flat list of chunk dicts
-        self._vectorizer: TfidfVectorizer | None = None
-        self._tfidf_matrix: Any = None
+        self._index: faiss.IndexFlatL2 | None = None
+        self._embedder: SentenceTransformer | None = None
+
+    def _get_embedder(self) -> SentenceTransformer:
+        if self._embedder is None:
+            self._embedder = SentenceTransformer(_EMBED_MODEL)
+        return self._embedder
 
     # -- document management -------------------------------------------------
 
     def add_document(
         self,
         filename: str,
-        file_bytes: bytes,
+        text: str,
     ) -> int:
-        """Parse, chunk, and index a single file.  Returns chunk count."""
-        ext = Path(filename).suffix.lower()
-        if ext == ".pdf":
-            text = extract_text_from_pdf(file_bytes)
-        elif ext in {".txt", ".text", ".md"}:
-            text = extract_text_from_txt(file_bytes)
-        else:
-            raise ValueError(f"Unsupported file type: {ext}")
-
+        """Chunk and index already-extracted *text*.  Returns chunk count."""
         chunks = chunk_text(text, source=filename)
         if not chunks:
             return 0
@@ -128,30 +129,35 @@ class RAGEngine:
         return len(chunks)
 
     def _rebuild_index(self) -> None:
-        """Rebuild the TF-IDF matrix from all stored chunks."""
+        """Rebuild the FAISS index from all stored chunks."""
         if not self.documents:
-            self._vectorizer = None
-            self._tfidf_matrix = None
+            self._index = None
             return
         corpus = [d["text"] for d in self.documents]
-        self._vectorizer = TfidfVectorizer(stop_words="english")
-        self._tfidf_matrix = self._vectorizer.fit_transform(corpus)
+        embedder = self._get_embedder()
+        vectors = embedder.encode(corpus, show_progress_bar=False)
+        vectors = np.array(vectors, dtype="float32")
+        dim = vectors.shape[1]
+        self._index = faiss.IndexFlatL2(dim)
+        self._index.add(vectors)
 
     # -- retrieval -----------------------------------------------------------
 
     def retrieve(self, question: str, top_k: int = 3) -> list[dict[str, Any]]:
         """Return the *top_k* most relevant chunks for *question*."""
-        if self._vectorizer is None or self._tfidf_matrix is None:
+        if self._index is None or not self.documents:
             return []
-        q_vec = self._vectorizer.transform([question])
-        scores = cosine_similarity(q_vec, self._tfidf_matrix).flatten()
-        ranked = scores.argsort()[::-1][:top_k]
+        embedder = self._get_embedder()
+        q_vec = embedder.encode([question], show_progress_bar=False)
+        q_vec = np.array(q_vec, dtype="float32")
+        distances, indices = self._index.search(q_vec, min(top_k, len(self.documents)))
         results = []
-        for i in ranked:
-            if scores[i] > 0:
-                doc = dict(self.documents[i])
-                doc["score"] = float(scores[i])
-                results.append(doc)
+        for rank, i in enumerate(indices[0]):
+            if i < 0:
+                continue
+            doc = dict(self.documents[i])
+            doc["score"] = float(1.0 / (1.0 + distances[0][rank]))
+            results.append(doc)
         return results
 
     # -- generation ----------------------------------------------------------
@@ -237,21 +243,29 @@ class RAGEngine:
 
     # -- persistence ---------------------------------------------------------
 
-    def save(self, directory: str = _INDEX_DIR) -> None:
-        """Persist documents to disk so the next session can reload."""
-        Path(directory).mkdir(parents=True, exist_ok=True)
-        with open(Path(directory) / "documents.json", "w") as f:
+    def save_index(self, directory: str = _INDEX_DIR) -> None:
+        """Persist documents and FAISS index to disk."""
+        dirpath = Path(directory)
+        dirpath.mkdir(parents=True, exist_ok=True)
+        with open(dirpath / "documents.json", "w") as f:
             json.dump(self.documents, f)
+        if self._index is not None:
+            faiss.write_index(self._index, str(dirpath / "index.faiss"))
 
-    def load(self, directory: str = _INDEX_DIR) -> bool:
+    def load_index(self, directory: str = _INDEX_DIR) -> bool:
         """Load a previously saved index.  Returns True on success."""
-        doc_path = Path(directory) / "documents.json"
+        dirpath = Path(directory)
+        doc_path = dirpath / "documents.json"
         if not doc_path.exists():
             return False
         try:
             with open(doc_path) as f:
                 self.documents = json.load(f)
-            self._rebuild_index()
+            faiss_path = dirpath / "index.faiss"
+            if faiss_path.exists():
+                self._index = faiss.read_index(str(faiss_path))
+            else:
+                self._rebuild_index()
             return True
         except Exception:
             return False
