@@ -29,7 +29,7 @@ st.set_page_config(
 
 if "engine" not in st.session_state:
     engine = RAGEngine()
-    engine.load()  # attempt to restore a saved index from disk
+    engine.load_index()  # attempt to restore a saved index from disk
     st.session_state["engine"] = engine
 
 if "uploaded_files" not in st.session_state:
@@ -61,8 +61,15 @@ with st.sidebar:
                 continue
             try:
                 raw = f.read()
-                count = engine.add_document(f.name, raw)
-                engine.save()
+                ext = f.name.rsplit(".", 1)[-1].lower() if "." in f.name else ""
+                if ext == "pdf":
+                    from rag_engine import extract_text_from_pdf
+                    text = extract_text_from_pdf(raw)
+                else:
+                    from rag_engine import extract_text_from_txt
+                    text = extract_text_from_txt(raw)
+                count = engine.add_document(f.name, text)
+                engine.save_index()
                 st.session_state["uploaded_files"].append(f.name)
                 st.success(f"✅ **{f.name}** — {count} chunk(s) indexed")
             except ValueError as exc:
