@@ -7,13 +7,17 @@ generation.  Falls back to extractive answering when no API key is set.
 
 from __future__ import annotations
 
+import io
 import json
+import logging
 import os
 import re
 from pathlib import Path
 from typing import Any
 
 from PyPDF2 import PdfReader
+
+logger = logging.getLogger(__name__)
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
@@ -22,14 +26,30 @@ from sklearn.metrics.pairwise import cosine_similarity
 # ---------------------------------------------------------------------------
 
 def extract_text_from_pdf(pdf_bytes: bytes) -> str:
-    """Return all text from a PDF byte-string."""
+    """Return all text from a PDF byte-string.
+
+    Raises ``ValueError`` with a user-friendly message when the file is
+    corrupt, encrypted, or otherwise unreadable.
+    """
+    if not pdf_bytes:
+        raise ValueError("The uploaded PDF file is empty.")
     try:
-        import io
         reader = PdfReader(io.BytesIO(pdf_bytes))
-        pages = [page.extract_text() or "" for page in reader.pages]
-        return "\n".join(pages)
     except Exception as exc:
-        raise ValueError(f"Could not read PDF: {exc}") from exc
+        logger.error("Failed to open PDF: %s", exc, exc_info=True)
+        raise ValueError(
+            "Could not open the PDF — the file may be corrupt or not a valid PDF."
+        ) from exc
+
+    try:
+        pages = [page.extract_text() or "" for page in reader.pages]
+    except Exception as exc:
+        logger.error("Failed to extract text from PDF pages: %s", exc, exc_info=True)
+        raise ValueError(
+            "Could not extract text from the PDF — some pages may be damaged."
+        ) from exc
+
+    return "\n".join(pages)
 
 
 def extract_text_from_txt(raw_bytes: bytes) -> str:
@@ -142,6 +162,7 @@ class RAGEngine:
         """Try to call an OpenAI-compatible API.  Returns None on failure."""
         api_key = os.getenv("OPENAI_API_KEY", "").strip()
         if not api_key:
+            logger.info("No OPENAI_API_KEY set — falling back to extractive answering.")
             return None
         try:
             from openai import OpenAI  # type: ignore[import-untyped]
@@ -177,6 +198,7 @@ class RAGEngine:
             )
             return resp.choices[0].message.content
         except Exception as exc:  # noqa: BLE001
+            logger.error("LLM generation failed: %s", exc, exc_info=True)
             return f"[LLM error: {exc}]"
 
     @staticmethod
